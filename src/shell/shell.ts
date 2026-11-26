@@ -22,6 +22,9 @@ export class Shell {
   private game: Game | null = null;
   private entry: GameEntry | null = null;
   private paused = false;
+  /** What the browser did to us since the game started — shown on the pause screen. */
+  private stats = { resize: 0, back: 0, fullscreen: 0, hidden: 0, blur: 0 };
+  private resizeTimer = 0;
   private backdrop = new Backdrop();
   private portrait = matchMedia('(orientation: portrait) and (pointer: coarse)');
   private probe: HTMLElement;
@@ -83,15 +86,34 @@ export class Shell {
       else if ((e.code === 'Enter' || e.code === 'Space') && !this.paused) this.game.onPress?.(-1);
     });
 
-    const onResize = () => this.resize();
+    // Mid-game, the phone can resize the page for a moment (a system bar flicking in, the back
+    // gesture's preview). Wait for the size to settle before relaying out, so a size that springs
+    // straight back costs nothing.
+    const onResize = () => {
+      this.stats.resize++;
+      clearTimeout(this.resizeTimer);
+      if (this.game && !this.paused) this.resizeTimer = window.setTimeout(() => this.resize(), 350);
+      else this.resize();
+    };
     window.addEventListener('resize', onResize);
     window.visualViewport?.addEventListener('resize', onResize);
-    window.addEventListener('orientationchange', () => setTimeout(onResize, 250));
+    window.addEventListener('orientationchange', () => setTimeout(() => this.resize(), 250));
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
+        this.stats.hidden++;
         this.pause();
         this.sfx.suspend();
       }
+    });
+    document.addEventListener('fullscreenchange', () => this.stats.fullscreen++);
+    window.addEventListener('blur', () => this.stats.blur++);
+    // Android's edge-swipe back gesture: while a game runs there's a history entry for it to use
+    // up, so a stray swipe pauses the game instead of previewing the app closing.
+    window.addEventListener('popstate', () => {
+      if (!this.game) return;
+      this.stats.back++;
+      history.pushState({ game: true }, '');
+      this.pause();
     });
 
     for (const g of GAMES) {
@@ -151,11 +173,17 @@ export class Shell {
     const cssW = window.innerWidth;
     const cssH = window.innerHeight;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    this.canvas.width = Math.round(cssW * dpr);
-    this.canvas.height = Math.round(cssH * dpr);
     const scale = cssH / WORLD_H;
     const cs = getComputedStyle(this.probe);
     const px = (v: string) => (parseFloat(v) || 0) / scale;
+    const inset = { l: px(cs.paddingLeft), r: px(cs.paddingRight), t: px(cs.paddingTop), b: px(cs.paddingBottom) };
+    const v = this.view;
+    if (v && v.cssW === cssW && v.cssH === cssH && v.dpr === dpr && JSON.stringify(v.inset) === JSON.stringify(inset)) return;
+    this.canvas.width = Math.round(cssW * dpr);
+    this.canvas.height = Math.round(cssH * dpr);
+    // A fixed pixel size, so if the page shrinks for a moment the picture is cropped, not squashed.
+    this.canvas.style.width = `${cssW}px`;
+    this.canvas.style.height = `${cssH}px`;
     this.view = {
       cssW,
       cssH,
@@ -163,7 +191,7 @@ export class Shell {
       scale,
       w: cssW / scale,
       h: WORLD_H,
-      inset: { l: px(cs.paddingLeft), r: px(cs.paddingRight), t: px(cs.paddingTop), b: px(cs.paddingBottom) },
+      inset,
     };
     this.backdrop.resize(this.view);
     this.game?.resize(this.view);
@@ -180,6 +208,8 @@ export class Shell {
     this.ui.menu.classList.add('hidden');
     this.ui.pause.classList.add('hidden');
     this.ui.pauseBtn.classList.remove('hidden');
+    this.stats = { resize: 0, back: 0, fullscreen: 0, hidden: 0, blur: 0 };
+    if (!history.state?.game) history.pushState({ game: true }, '');
     tryFullscreen();
   }
 
@@ -187,7 +217,7 @@ export class Shell {
     if (!this.game || this.paused) return;
     this.paused = true;
     this.music.muffle(true);
-    this.ui.diag.textContent = diagnostics();
+    this.ui.diag.textContent = diagnostics(this.stats);
     this.ui.pause.classList.remove('hidden');
     this.ui.pauseBtn.classList.add('hidden');
   }
@@ -213,6 +243,8 @@ export class Shell {
     this.ui.pause.classList.add('hidden');
     this.ui.pauseBtn.classList.add('hidden');
     this.ui.menu.classList.remove('hidden');
+    // Use up the game's history entry, so back from the menu leaves the app as normal.
+    if (history.state?.game) history.back();
   }
 
   // ---- sound panel ---------------------------------------------------------
@@ -408,7 +440,7 @@ export class Shell {
  * iPhone Safari has no Fullscreen API; Add to Home Screen is the only way there.
  */
 function tryFullscreen(): void {
-  if (!matchMedia('(pointer: coarse)').matches) return;
+  if (!matchMedia('(pointer: coarse)').matches || matchMedia('(display-mode: fullscreen)').matches) return;
   const el = document.documentElement;
   if (!el.requestFullscreen || document.fullscreenElement) return;
   el.requestFullscreen({ navigationUI: 'hide' })
@@ -417,9 +449,12 @@ function tryFullscreen(): void {
 }
 
 /** Small print on the pause screen to help debug display problems on a real phone. */
-function diagnostics(): string {
+function diagnostics(s: Record<string, number>): string {
   const modes = ['fullscreen', 'standalone', 'minimal-ui', 'browser'];
   const mode = modes.find((m) => matchMedia(`(display-mode: ${m})`).matches) ?? '?';
   const fs = document.fullscreenElement ? 'on' : 'off';
-  return `display ${mode} · fullscreen api ${fs} · ${innerWidth}×${innerHeight} @${devicePixelRatio}x`;
+  const events = Object.entries(s)
+    .map(([k, n]) => `${k} ${n}`)
+    .join(' · ');
+  return `display ${mode} · fullscreen api ${fs} · ${innerWidth}×${innerHeight} @${devicePixelRatio}x\nsince start: ${events}`;
 }

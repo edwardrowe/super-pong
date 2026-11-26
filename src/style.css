@@ -149,6 +149,7 @@ canvas {
 .diag {
   font-size: 11px;
   opacity: 0.35;
+  white-space: pre-line;
 }
 
 .row {
